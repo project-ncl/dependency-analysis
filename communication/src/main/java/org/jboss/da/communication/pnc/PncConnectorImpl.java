@@ -1,5 +1,6 @@
 package org.jboss.da.communication.pnc;
 
+import java.io.IOException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -7,8 +8,10 @@ import java.util.List;
 
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import jakarta.ws.rs.ProcessingException;
 
 import org.jboss.da.common.lookup.LookupMode;
+import org.jboss.da.common.util.Throwables;
 import org.jboss.da.communication.repository.api.RepositoryException;
 import org.jboss.da.model.rest.GA;
 import org.jboss.pnc.client.ArtifactClient;
@@ -27,7 +30,7 @@ import org.slf4j.Logger;
 public class PncConnectorImpl implements PncConnector {
 
     @Inject
-    private Logger log;
+    Logger log;
 
     private String pncUrl;
 
@@ -38,19 +41,38 @@ public class PncConnectorImpl implements PncConnector {
 
     private Collection<ArtifactInfo> getArtifacts(String identifierPattern, RepositoryType repoType, LookupMode mode)
             throws RepositoryException {
-        ArtifactClient artifactClient = getArtifactClient();
-        RemoteCollection<ArtifactInfo> artCollection;
-        try {
-            artCollection = artifactClient.getAllFiltered(
+        // getAll() reads every page, so the client can be closed right after it
+        try (ArtifactClient artifactClient = getArtifactClient()) {
+            RemoteCollection<ArtifactInfo> artCollection = artifactClient.getAllFiltered(
                     identifierPattern,
                     mode.getArtifactQualities(),
                     repoType,
                     mode.getBuildCategories());
+            return artCollection.getAll();
         } catch (RemoteResourceException ex) {
+            if (isTransient(ex.getStatus())) {
+                // expected while PNC is busy and retried by the client: no stack trace
+                log.warn("PNC at {} is unavailable (HTTP {})", pncUrl, ex.getStatus());
+                throw new PncUnavailableException(
+                        "PNC is unavailable at " + pncUrl + " (HTTP " + ex.getStatus() + ")",
+                        ex);
+            }
+            log.error("Caught error when reading artifacts from PNC from {}", pncUrl, ex);
+            throw new RepositoryException("Error when reading artifacts from PNC from " + pncUrl, ex);
+        } catch (ProcessingException ex) {
+            // the generated client only wraps HTTP errors: connection failures and timeouts surface here
+            if (Throwables.causeOfType(ex, IOException.class) != null) {
+                log.warn("Cannot reach PNC at {}: {}", pncUrl, ex.getMessage());
+                throw new PncUnavailableException("PNC cannot be reached at " + pncUrl, ex);
+            }
             log.error("Caught error when reading artifacts from PNC from {}", pncUrl, ex);
             throw new RepositoryException("Error when reading artifacts from PNC from " + pncUrl, ex);
         }
-        return artCollection.getAll();
+    }
+
+    // 502 included: routers and proxies answer it while PNC restarts
+    private static boolean isTransient(int status) {
+        return status == 429 || status == 502 || status == 503 || status == 504;
     }
 
     @Override
@@ -89,7 +111,7 @@ public class PncConnectorImpl implements PncConnector {
         return versions;
     }
 
-    private ArtifactClient getArtifactClient() {
+    ArtifactClient getArtifactClient() {
         URI uri = URI.create(pncUrl);
 
         Configuration config = getClientConfig(uri.getScheme(), uri.getHost(), uri.getPort());

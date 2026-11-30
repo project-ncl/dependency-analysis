@@ -16,6 +16,8 @@ import jakarta.ws.rs.ext.Provider;
 
 import org.apache.maven.scm.ScmException;
 import org.jboss.da.common.CommunicationException;
+import org.jboss.da.common.util.Throwables;
+import org.jboss.da.communication.pnc.PncUnavailableException;
 import org.jboss.da.communication.pom.PomAnalysisException;
 import org.jboss.da.communication.repository.api.RepositoryException;
 import org.jboss.da.model.rest.ErrorMessage;
@@ -25,11 +27,26 @@ import org.slf4j.Logger;
 @Provider
 public class AllExceptionsMapper implements ExceptionMapper<Exception> {
 
+    private static final int RETRY_AFTER_SECONDS = 30;
+
     @Inject
     Logger log;
 
     @Override
     public Response toResponse(Exception e) {
+        // lookups wrap it (ExecutionException, ProductException): look through the causes
+        PncUnavailableException unavailable = Throwables.causeOfType(e, PncUnavailableException.class);
+        if (unavailable != null) {
+            log.warn("PNC is unavailable, answering 503 so that the client retries: {}", unavailable.getMessage());
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE)
+                    .header("Retry-After", RETRY_AFTER_SECONDS)
+                    .entity(
+                            new ErrorMessage(
+                                    COMMUNICATION_FAIL,
+                                    "PNC is temporarily unavailable",
+                                    unavailable.getMessage()))
+                    .build();
+        }
         if (e instanceof ValidationException) { // order of tests is important
             return ((ValidationException) e).getResponse();
         } else if (e instanceof NoSuchElementException) {
