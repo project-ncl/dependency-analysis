@@ -2,9 +2,13 @@ package org.jboss.da.communication.indy;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
+import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.stubFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
+import static com.github.tomakehurst.wiremock.stubbing.Scenario.STARTED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.lenient;
 
@@ -16,7 +20,10 @@ import org.jboss.da.common.logging.UserLog;
 import org.jboss.da.communication.indy.impl.IndyConnectorImpl;
 import org.jboss.da.communication.pom.api.PomAnalyzer;
 import org.jboss.da.communication.repository.MetadataFileParser;
+import org.jboss.da.communication.repository.api.RepositoryException;
+import org.jboss.da.communication.repository.api.RepositoryUnavailableException;
 import org.jboss.da.model.rest.GA;
+import org.jboss.da.model.rest.GAV;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -65,6 +72,8 @@ public class IndyConnectorTest {
 
     private AutoCloseable object;
 
+    private Configuration.Indy indy;
+
     private static final String REDHAT3 = "1.9.13.redhat-3";
 
     private static final String REDHAT2 = "1.9.13.redhat-2";
@@ -92,7 +101,7 @@ public class IndyConnectorTest {
 
     @BeforeEach
     void stubConfiguration() throws ReflectiveOperationException {
-        Configuration.Indy indy = Mockito.mock(Configuration.Indy.class);
+        indy = Mockito.mock(Configuration.Indy.class);
         lenient().when(daConfiguration.indy()).thenReturn(indy);
         lenient().when(indy.indyUrl()).thenReturn("http://localhost:8082");
         lenient().when(indy.indyGroup()).thenReturn("DA-TEST-GROUP");
@@ -153,5 +162,57 @@ public class IndyConnectorTest {
         assertTrue(versionsOfGA.contains("3.0.0-beta1"));
         assertTrue(versionsOfGA.contains("3.0.0-rc1"));
         assertTrue(versionsOfGA.contains("3.1.0"));
+    }
+
+    private static final String GA_METADATA_URL = "/api/content/maven/group/DA-TEST-GROUP/foo/bar/baz/maven-metadata.xml";
+
+    @Test
+    public void transientErrorsAreRetried() throws CommunicationException {
+        stubFor(
+                get(urlEqualTo(GA_METADATA_URL)).inScenario("restart")
+                        .whenScenarioStateIs(STARTED)
+                        .willReturn(aResponse().withStatus(503))
+                        .willSetStateTo("up"));
+        stubFor(
+                get(urlEqualTo(GA_METADATA_URL)).inScenario("restart")
+                        .whenScenarioStateIs("up")
+                        .willReturn(aResponse().withStatus(200).withBody(FOOBAR_MAVEN_METADATA)));
+
+        assertEquals(3, indyConnector.getVersionsOfGA(GA).size());
+        WireMock.verify(2, getRequestedFor(urlEqualTo(GA_METADATA_URL)));
+    }
+
+    @Test
+    public void anUnavailableIndyIsReportedAsUnavailable() {
+        lenient().when(indy.indyRequestRetries()).thenReturn(1);
+        stubFor(get(urlEqualTo(GA_METADATA_URL)).willReturn(aResponse().withStatus(429).withBody("slow down")));
+
+        assertThrows(RepositoryUnavailableException.class, () -> indyConnector.getVersionsOfGA(GA));
+        WireMock.verify(2, getRequestedFor(urlEqualTo(GA_METADATA_URL)));
+    }
+
+    @Test
+    public void otherErrorsAreNotRetriedNorReportedAsUnavailable() {
+        stubFor(get(urlEqualTo(GA_METADATA_URL)).willReturn(aResponse().withStatus(403).withBody("denied")));
+
+        RepositoryException e = assertThrows(RepositoryException.class, () -> indyConnector.getVersionsOfGA(GA));
+        assertFalse(e instanceof RepositoryUnavailableException);
+        WireMock.verify(1, getRequestedFor(urlEqualTo(GA_METADATA_URL)));
+    }
+
+    @Test
+    public void aMissingMetadataFileIsAnEmptyVersionList() throws CommunicationException {
+        stubFor(get(urlEqualTo(GA_METADATA_URL)).willReturn(aResponse().withStatus(404).withBody("not found")));
+
+        assertTrue(indyConnector.getVersionsOfGA(GA).isEmpty());
+    }
+
+    @Test
+    public void aMissingPomDoesNotExist() throws CommunicationException {
+        stubFor(
+                get(urlEqualTo("/api/content/maven/group/DA-PUBLIC-TEST-GROUP/foo/bar/baz/1.0/baz-1.0.pom"))
+                        .willReturn(aResponse().withStatus(404)));
+
+        assertFalse(indyConnector.doesGAVExistInPublicRepo(new GAV("foo.bar", "baz", "1.0")));
     }
 }

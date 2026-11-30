@@ -113,6 +113,12 @@
       <scope>test</scope>
     </dependency>
     <dependency>
+      <!-- MicroProfile REST client implementation, so PncConnectorImplTest can run the real PNC client -->
+      <groupId>org.jboss.resteasy.microprofile</groupId>
+      <artifactId>microprofile-rest-client</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
       <groupId>org.skyscreamer</groupId>
       <artifactId>jsonassert</artifactId>
       <scope>test</scope>

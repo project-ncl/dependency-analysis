@@ -10,7 +10,9 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
 import org.jboss.da.common.lookup.LookupMode;
+import org.jboss.da.common.util.Throwables;
 import org.jboss.da.communication.repository.api.RepositoryException;
+import org.jboss.da.communication.repository.api.RepositoryUnavailableException;
 import org.jboss.da.model.rest.GA;
 import org.jboss.pnc.client.ArtifactClient;
 import org.jboss.pnc.client.Configuration;
@@ -28,7 +30,7 @@ import org.slf4j.Logger;
 public class PncConnectorImpl implements PncConnector {
 
     @Inject
-    private Logger log;
+    Logger log;
 
     @Inject
     PNCClientAuth pncClientAuth;
@@ -42,19 +44,37 @@ public class PncConnectorImpl implements PncConnector {
 
     private Collection<ArtifactInfo> getArtifacts(String identifierPattern, RepositoryType repoType, LookupMode mode)
             throws RepositoryException {
-        ArtifactClient artifactClient = getArtifactClient();
-        RemoteCollection<ArtifactInfo> artCollection;
-        try {
-            artCollection = artifactClient.getAllFiltered(
+        // getAll() reads every page, so the client can be closed right after it
+        try (ArtifactClient artifactClient = getArtifactClient()) {
+            RemoteCollection<ArtifactInfo> artCollection = artifactClient.getAllFiltered(
                     identifierPattern,
                     mode.getArtifactQualities(),
                     repoType,
                     mode.getBuildCategories());
+            return artCollection.getAll();
         } catch (RemoteResourceException ex) {
+            // expected while PNC is busy and retried by the client: logged without a stack trace
+            if (RepositoryUnavailableException.isTransientStatus(ex.getStatus())) {
+                log.warn("PNC at {} is unavailable (HTTP {})", pncUrl, ex.getStatus());
+                throw new PncUnavailableException(
+                        "PNC is unavailable at " + pncUrl + " (HTTP " + ex.getStatus() + ")",
+                        ex);
+            }
+            if (isConnectionFailure(ex)) {
+                log.warn("Cannot reach PNC at {}: {}", pncUrl, ex.getMessage());
+                throw new PncUnavailableException("PNC cannot be reached at " + pncUrl, ex);
+            }
             log.error("Caught error when reading artifacts from PNC from {}", pncUrl, ex);
             throw new RepositoryException("Error when reading artifacts from PNC from " + pncUrl, ex);
         }
-        return artCollection.getAll();
+    }
+
+    /**
+     * The PNC client reports connection failures and timeouts as a RemoteResourceException without an HTTP status
+     * (-1), caused by the underlying IOException.
+     */
+    private static boolean isConnectionFailure(RemoteResourceException ex) {
+        return ex.getStatus() == -1 && Throwables.causeOfType(ex.getCause(), IOException.class) != null;
     }
 
     @Override
@@ -93,15 +113,37 @@ public class PncConnectorImpl implements PncConnector {
         return versions;
     }
 
-    private ArtifactClient getArtifactClient() {
+    ArtifactClient getArtifactClient() {
         URI uri = URI.create(pncUrl);
 
-        Configuration config = getClientConfig(uri.getScheme(), uri.getHost(), uri.getPort());
-
-        return new ArtifactClient(config);
+        return new ClosingArtifactClient(clientConfig(uri.getScheme(), uri.getHost(), uri.getPort()).build());
     }
 
-    private Configuration getClientConfig(String protocol, String host, int port) {
+    /** ClientBase.close() closes only its JAX-RS client, not the MicroProfile proxy that sends the requests. */
+    static class ClosingArtifactClient extends ArtifactClient {
+
+        ClosingArtifactClient(Configuration configuration) {
+            super(configuration);
+        }
+
+        @Override
+        public void close() {
+            try {
+                super.close();
+            } finally {
+                // MicroProfile Rest Client proxies are AutoCloseable by spec
+                if (proxy instanceof AutoCloseable closeable) {
+                    try {
+                        closeable.close();
+                    } catch (Exception e) {
+                        throw new IllegalStateException("Cannot close the PNC client", e);
+                    }
+                }
+            }
+        }
+    }
+
+    Configuration.ConfigurationBuilder clientConfig(String protocol, String host, int port) {
         Configuration.ConfigurationBuilder builder = Configuration.builder();
         builder.protocol(protocol);
         builder.host(host);
@@ -116,7 +158,7 @@ public class PncConnectorImpl implements PncConnector {
             throw new RuntimeException(e);
         }
 
-        return builder.build();
+        return builder;
     }
 
 }
