@@ -9,6 +9,10 @@ import org.jboss.da.common.CommunicationException;
  */
 public class RepositoryException extends CommunicationException {
 
+    public RepositoryException(String message) {
+        super(message);
+    }
+
     public RepositoryException(String message, Throwable cause) {
         super(message, cause);
     }

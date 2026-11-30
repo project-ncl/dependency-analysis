@@ -2,9 +2,13 @@ package org.jboss.da.communication.artifactory;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
+import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.stubFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
+import static com.github.tomakehurst.wiremock.stubbing.Scenario.STARTED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.lenient;
 
@@ -20,6 +24,8 @@ import org.jboss.da.common.config.Configuration;
 import org.jboss.da.common.logging.UserLog;
 import org.jboss.da.communication.pom.api.PomAnalyzer;
 import org.jboss.da.communication.repository.MetadataFileParser;
+import org.jboss.da.communication.repository.api.RepositoryException;
+import org.jboss.da.communication.repository.api.RepositoryUnavailableException;
 import org.jboss.da.communication.rt.ArtifactoryConnector;
 import org.jboss.da.model.rest.GA;
 import org.jboss.pnc.api.enums.RepositoryType;
@@ -96,6 +102,7 @@ public class ArtifactoryConnectorTest {
 
     @BeforeEach
     void stubConfiguration() throws ReflectiveOperationException {
+        object = MockitoAnnotations.openMocks(this);
         lenient().when(daConfiguration.artifactory()).thenReturn(rtConfig);
         lenient().when(rtConfig.url()).thenReturn(Optional.of(URI.create("http://localhost:8082")));
         Map<RepositoryType, String> groups = Map.of(
@@ -109,7 +116,6 @@ public class ArtifactoryConnectorTest {
         lenient().when(rtConfig.requestRetries()).thenReturn(10);
 
         artifactoryConnector = new ArtifactoryConnector(log, userLog, daConfiguration, parser);
-        object = MockitoAnnotations.openMocks(this);
     }
 
     @AfterEach
@@ -191,5 +197,59 @@ public class ArtifactoryConnectorTest {
                 WireMock.findUnmatchedRequests().isEmpty(),
                 "Unmatched requests: " + WireMock.findUnmatchedRequests());
         assertTrue(versionsOfNpm.isEmpty(), "Expected empty list for non-existent npm package");
+    }
+
+    private static final String GA_METADATA_URL = "/artifactory/DA-MVN-TEST-GROUP/foo/bar/baz/maven-metadata.xml";
+
+    @Test
+    public void transientErrorsAreRetried() throws CommunicationException {
+        stubFor(
+                get(urlEqualTo(GA_METADATA_URL)).inScenario("restart")
+                        .whenScenarioStateIs(STARTED)
+                        .willReturn(aResponse().withStatus(502))
+                        .willSetStateTo("up"));
+        stubFor(
+                get(urlEqualTo(GA_METADATA_URL)).inScenario("restart")
+                        .whenScenarioStateIs("up")
+                        .willReturn(aResponse().withStatus(200).withBody(FOOBAR_MAVEN_METADATA)));
+
+        assertEquals(3, artifactoryConnector.getVersionsOfGA(GA).size());
+        WireMock.verify(2, getRequestedFor(urlEqualTo(GA_METADATA_URL)));
+    }
+
+    @Test
+    public void anUnavailableArtifactoryIsReportedAsUnavailable() {
+        lenient().when(rtConfig.requestRetries()).thenReturn(1);
+        stubFor(get(urlEqualTo(GA_METADATA_URL)).willReturn(aResponse().withStatus(503).withBody("<html>busy</html>")));
+
+        assertThrows(RepositoryUnavailableException.class, () -> artifactoryConnector.getVersionsOfGA(GA));
+        WireMock.verify(2, getRequestedFor(urlEqualTo(GA_METADATA_URL)));
+    }
+
+    @Test
+    public void errorAnswersAreNotParsed() {
+        stubFor(
+                get(urlEqualTo(GA_METADATA_URL))
+                        .willReturn(aResponse().withStatus(403).withBody("<html>denied</html>")));
+
+        RepositoryException e = assertThrows(RepositoryException.class, () -> artifactoryConnector.getVersionsOfGA(GA));
+        assertFalse(e instanceof RepositoryUnavailableException);
+        assertTrue(e.getMessage().contains("HTTP 403"), e.getMessage());
+        WireMock.verify(1, getRequestedFor(urlEqualTo(GA_METADATA_URL)));
+    }
+
+    @Test
+    public void anInterruptIsNotAnEmptyVersionList() {
+        stubFor(
+                get(urlEqualTo(GA_METADATA_URL))
+                        .willReturn(aResponse().withStatus(200).withBody(FOOBAR_MAVEN_METADATA)));
+
+        Thread.currentThread().interrupt();
+        try {
+            assertThrows(RepositoryException.class, () -> artifactoryConnector.getVersionsOfGA(GA));
+            assertTrue(Thread.currentThread().isInterrupted(), "the interrupt flag must be kept");
+        } finally {
+            Thread.interrupted();
+        }
     }
 }

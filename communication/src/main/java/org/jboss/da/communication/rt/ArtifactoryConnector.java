@@ -2,6 +2,7 @@ package org.jboss.da.communication.rt;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -21,6 +22,7 @@ import org.jboss.da.communication.pom.model.MavenProject;
 import org.jboss.da.communication.repository.MetadataFileParser;
 import org.jboss.da.communication.repository.api.RepositoryConnector;
 import org.jboss.da.communication.repository.api.RepositoryException;
+import org.jboss.da.communication.repository.api.RepositoryUnavailableException;
 import org.jboss.da.model.rest.GA;
 import org.jboss.da.model.rest.GAV;
 import org.jboss.pnc.api.enums.RepositoryType;
@@ -65,10 +67,7 @@ public class ArtifactoryConnector implements RepositoryConnector {
             userLog.info("Retrieving versions for maven artifacts {} from {}", ga, query);
 
             HttpResponse<InputStream> connection = makeRequest(query);
-            if (connection == null) {
-                return Collections.emptyList();
-            }
-            if (connection.statusCode() == 404) {
+            if (!isSuccessful(connection, query)) {
                 log.debug("Maven metadata for {} not found (404). Assuming empty version list.", ga);
                 return Collections.emptyList();
             }
@@ -88,6 +87,8 @@ public class ArtifactoryConnector implements RepositoryConnector {
                     versions);
 
             return versions;
+        } catch (RepositoryException e) {
+            throw e;
         } catch (IOException | CommunicationException e) {
             log.debug("Failed to obtain versions for {} from repository on url {}", ga, query, e);
             throw new RepositoryException(
@@ -104,10 +105,7 @@ public class ArtifactoryConnector implements RepositoryConnector {
             log.info("Retrieving npm metadata for {} from {}", packageName, query);
 
             HttpResponse<InputStream> connection = makeRequest(query);
-            if (connection == null) {
-                return Collections.emptyList();
-            }
-            if (connection.statusCode() == 404) {
+            if (!isSuccessful(connection, query)) {
                 log.debug("Npm metadata for {} not found (404). Assuming empty version list.", packageName);
                 return Collections.emptyList();
             }
@@ -165,27 +163,71 @@ public class ArtifactoryConnector implements RepositoryConnector {
     }
 
     private HttpResponse<InputStream> makeRequest(String path) throws IOException {
-        try {
-            int retry = 0;
+        for (int attempt = 0;; attempt++) {
+            if (attempt > 0) {
+                sleep(Math.min((1L << attempt) * 100L, 5000L), path);
+            }
+            HttpRequest.Builder builder = HttpRequest.newBuilder()
+                    .GET()
+                    .uri(rtConfiguration.url().get().resolve(path))
+                    .timeout(rtConfiguration.requestTimeout())
+                    .header("Authorization", "Bearer " + rtConfiguration.accessToken().get());
+
+            MDCUtils.getHeadersFromMDC().forEach(builder::setHeader);
+
             HttpResponse<InputStream> response;
-            do {
-                retry++;
-                HttpRequest.Builder builder = HttpRequest.newBuilder()
-                        .GET()
-                        .uri(rtConfiguration.url().get().resolve(path))
-                        .timeout(rtConfiguration.requestTimeout())
-                        .header("Authorization", "Bearer " + rtConfiguration.accessToken().get());
-
-                MDCUtils.getHeadersFromMDC().forEach(builder::setHeader);
-
+            try {
                 response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
-            } while ((response.statusCode() == 504 || response.statusCode() == 500)
-                    && retry <= rtConfiguration.requestRetries());
-
-            return response;
-        } catch (InterruptedException e) {
-            // DA got interrupted while the request was processing
-            return null;
+            } catch (InterruptedException e) {
+                throw interrupted(path, e);
+            }
+            int status = response.statusCode();
+            if (!isRetryable(status) || attempt >= rtConfiguration.requestRetries()) {
+                return response;
+            }
+            // release the connection of the discarded answer
+            response.body().close();
+            log.warn("Request to {} failed with status {}, retrying...", path, status);
         }
+    }
+
+    private static boolean isRetryable(int status) {
+        return status == 500 || RepositoryUnavailableException.isTransientStatus(status);
+    }
+
+    /**
+     * True for a 2xx answer, false for 404. Any other answer is closed and reported, so that error pages never reach
+     * the metadata parsers.
+     */
+    private static boolean isSuccessful(HttpResponse<InputStream> response, String path)
+            throws IOException, RepositoryException {
+        int status = response.statusCode();
+        if (status >= 200 && status < 300) {
+            return true;
+        }
+        response.body().close();
+        if (status == 404) {
+            return false;
+        }
+        String message = "Artifactory answered HTTP " + status + " for " + path;
+        if (RepositoryUnavailableException.isTransientStatus(status)) {
+            throw new RepositoryUnavailableException(message);
+        }
+        throw new RepositoryException(message);
+    }
+
+    private static void sleep(long millis, String path) throws InterruptedIOException {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            throw interrupted(path, e);
+        }
+    }
+
+    private static InterruptedIOException interrupted(String path, InterruptedException e) {
+        Thread.currentThread().interrupt();
+        InterruptedIOException ex = new InterruptedIOException("Interrupted while requesting " + path);
+        ex.initCause(e);
+        return ex;
     }
 }
